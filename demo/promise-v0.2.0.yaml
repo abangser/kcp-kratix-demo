@@ -1,0 +1,427 @@
+apiVersion: platform.kratix.io/v1alpha1
+kind: Promise
+metadata:
+  name: postgres
+  labels:
+    kratix.io/promise-version: v0.2.0
+  annotations:
+    demo.kcp.kratix.io/provider-workspace: root:kcp-demo-provider
+    demo.kcp.kratix.io/tenant-workspace: root:kcp-demo-tenant
+spec:
+  api:
+    apiVersion: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    metadata:
+      name: postgreses.demo.kcp.kratix.io
+    spec:
+      group: demo.kcp.kratix.io
+      scope: Namespaced
+      names:
+        kind: Postgres
+        plural: postgreses
+        singular: postgres
+        shortNames:
+          - pg
+      versions:
+        - name: v1alpha1
+          served: true
+          storage: true
+          additionalPrinterColumns:
+            - name: Team
+              type: string
+              jsonPath: .spec.team
+            - name: Env
+              type: string
+              jsonPath: .spec.environment
+            - name: Storage
+              type: string
+              jsonPath: .spec.storage
+            - name: Version
+              type: string
+              jsonPath: .spec.version
+          schema:
+            openAPIV3Schema:
+              type: object
+              properties:
+                spec:
+                  type: object
+                  required:
+                    - storage
+                    - team
+                    - environment
+                  properties:
+                    storage:
+                      type: string
+                      description: Requested database storage, expressed in whole Gi units.
+                      pattern: ^[1-9][0-9]*Gi$
+                      examples:
+                        - 5Gi
+                    team:
+                      type: string
+                      description: Owning team identifier used for tenancy and naming.
+                      minLength: 2
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      examples:
+                        - payments
+                    environment:
+                      type: string
+                      description: Deployment environment for the requested database instance.
+                      enum:
+                        - dev
+                        - staging
+                        - prod
+                    version:
+                      type: string
+                      description: Postgres major version rolled out by the Promise.
+                      default: "16"
+                      enum:
+                        - "16"
+                        - "17"
+                status:
+                  type: object
+                  required:
+                    - observedGeneration
+                    - kratix
+                  properties:
+                    observedGeneration:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      description: Latest source generation observed by the bridge.
+                    kratix:
+                      type: object
+                      required:
+                        - workspace
+                        - mirroredName
+                        - mirroredNamespace
+                        - message
+                        - instanceName
+                        - storage
+                        - version
+                        - ready
+                      properties:
+                        workspace:
+                          type: string
+                          description: KCP workspace path mirrored by the bridge.
+                        mirroredName:
+                          type: string
+                          description: Name of the Kratix-side mirrored resource.
+                        mirroredNamespace:
+                          type: string
+                          description: Namespace of the Kratix-side mirrored resource.
+                        message:
+                          type: string
+                          description: Summary message reported by Kratix.
+                        instanceName:
+                          type: string
+                          description: Provisioned instance name reported by Kratix.
+                        storage:
+                          type: string
+                          description: Storage requested or reported by Kratix.
+                        version:
+                          type: string
+                          description: Version reported by Kratix.
+                        ready:
+                          type: boolean
+                          description: Whether the mirrored Kratix resource has an instance name.
+              required:
+                - spec
+          subresources:
+            status: {}
+  workflows:
+    promise:
+      configure:
+        - apiVersion: platform.kratix.io/v1alpha1
+          kind: Pipeline
+          metadata:
+            name: publish-api-to-kcp
+          spec:
+            volumes:
+              - name: kcp-provider-kubeconfig
+                secret:
+                  secretName: kcp-provider-kubeconfig
+            containers:
+              - name: publish-kcp-api
+                image: python:3.12-alpine
+                command:
+                  - /bin/sh
+                  - -c
+                args:
+                  - |
+                    set -eu
+                    apk add --no-cache curl >/tmp/apk.log
+                    ARCH="$(uname -m)"
+                    case "${ARCH}" in
+                      x86_64) KUBECTL_ARCH=amd64 ;;
+                      aarch64) KUBECTL_ARCH=arm64 ;;
+                      *) echo "unsupported architecture: ${ARCH}" >&2; exit 1 ;;
+                    esac
+                    curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.33.0/bin/linux/${KUBECTL_ARCH}/kubectl"
+                    chmod +x /usr/local/bin/kubectl
+                    pip install --no-cache-dir kratix-sdk >/tmp/pip.log
+                    python - <<'PY'
+                    import copy
+                    import hashlib
+                    import json
+                    from pathlib import Path
+
+                    import kratix_sdk as ks
+                    import yaml
+
+                    sdk = ks.KratixSDK()
+                    promise = sdk.read_promise_input()
+
+                    promise_name = promise.get_name()
+                    annotations = promise.data.get("metadata", {}).get("annotations", {})
+                    crd_spec = promise.data["spec"]["api"]["spec"]
+                    group = crd_spec["group"]
+                    names = copy.deepcopy(crd_spec["names"])
+                    names.setdefault("listKind", f'{names["kind"]}List')
+                    plural = names["plural"]
+                    provider_workspace = annotations.get(
+                        "demo.kcp.kratix.io/provider-workspace",
+                        "root:kcp-demo-provider",
+                    )
+                    tenant_workspace = annotations.get(
+                        "demo.kcp.kratix.io/tenant-workspace",
+                        "root:kcp-demo-tenant",
+                    )
+
+                    versions = []
+                    for version in crd_spec["versions"]:
+                        mapped = copy.deepcopy(version)
+                        schema = mapped.get("schema", {}).get("openAPIV3Schema")
+                        if schema is not None:
+                            mapped["schema"] = schema
+                        versions.append(mapped)
+
+                    normalized_api = json.dumps(crd_spec, sort_keys=True, separators=(",", ":"))
+                    schema_hash = hashlib.sha256(normalized_api.encode("utf-8")).hexdigest()[:10]
+                    schema_name = f"s{schema_hash}.{plural}.{group}"
+
+                    labels = {
+                        "kratix.io/promise-name": promise_name,
+                        "demo.kcp.kratix.io/source": "promise-api",
+                    }
+
+                    api_resource_schema = {
+                        "apiVersion": "apis.kcp.io/v1alpha1",
+                        "kind": "APIResourceSchema",
+                        "metadata": {"name": schema_name, "labels": labels},
+                        "spec": {
+                            "group": group,
+                            "names": names,
+                            "scope": crd_spec["scope"],
+                            "versions": versions,
+                        },
+                    }
+
+                    api_export = {
+                        "apiVersion": "apis.kcp.io/v1alpha2",
+                        "kind": "APIExport",
+                        "metadata": {"name": promise_name, "labels": labels},
+                        "spec": {
+                            "resources": [
+                                {
+                                    "group": group,
+                                    "name": plural,
+                                    "schema": schema_name,
+                                    "storage": {"crd": {}},
+                                }
+                            ]
+                        },
+                    }
+
+                    output_dir = Path("/tmp/kcp-publication")
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    publication_file = output_dir / "publication.yaml"
+                    publication_file.write_text(
+                        yaml.safe_dump_all(
+                            [api_resource_schema, api_export], sort_keys=False
+                        ),
+                        encoding="utf-8",
+                    )
+
+                    status = ks.Status()
+                    status.set("kcpPublication.schemaName", schema_name)
+                    status.set("kcpPublication.exportName", promise_name)
+                    status.set("kcpPublication.group", group)
+                    status.set("kcpPublication.resource", plural)
+                    status.set("kcpPublication.providerWorkspace", provider_workspace)
+                    status.set("kcpPublication.mode", "direct-apply")
+                    status.set("kcpBinding.tenantWorkspace", tenant_workspace)
+                    status.set("kcpBinding.export.name", promise_name)
+                    status.set("kcpBinding.export.path", provider_workspace)
+                    sdk.write_status(status)
+                    PY
+                    kubectl --kubeconfig /kubeconfigs/kcp-provider/config apply -f /tmp/kcp-publication/publication.yaml
+                volumeMounts:
+                  - name: kcp-provider-kubeconfig
+                    mountPath: /kubeconfigs/kcp-provider
+                    readOnly: true
+      delete:
+        - apiVersion: platform.kratix.io/v1alpha1
+          kind: Pipeline
+          metadata:
+            name: delete-api-from-kcp
+          spec:
+            volumes:
+              - name: kcp-provider-kubeconfig
+                secret:
+                  secretName: kcp-provider-kubeconfig
+            containers:
+              - name: delete-kcp-api
+                image: python:3.12-alpine
+                command:
+                  - /bin/sh
+                  - -c
+                args:
+                  - |
+                    set -eu
+                    apk add --no-cache curl >/tmp/apk.log
+                    ARCH="$(uname -m)"
+                    case "${ARCH}" in
+                      x86_64) KUBECTL_ARCH=amd64 ;;
+                      aarch64) KUBECTL_ARCH=arm64 ;;
+                      *) echo "unsupported architecture: ${ARCH}" >&2; exit 1 ;;
+                    esac
+                    curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.33.0/bin/linux/${KUBECTL_ARCH}/kubectl"
+                    chmod +x /usr/local/bin/kubectl
+                    pip install --no-cache-dir kratix-sdk >/tmp/pip.log
+                    python - <<'PY'
+                    import hashlib
+                    import json
+                    from pathlib import Path
+
+                    import kratix_sdk as ks
+                    import yaml
+
+                    sdk = ks.KratixSDK()
+                    promise = sdk.read_promise_input()
+
+                    promise_name = promise.get_name()
+                    crd_spec = promise.data["spec"]["api"]["spec"]
+                    group = crd_spec["group"]
+                    plural = crd_spec["names"]["plural"]
+
+                    normalized_api = json.dumps(crd_spec, sort_keys=True, separators=(",", ":"))
+                    schema_hash = hashlib.sha256(normalized_api.encode("utf-8")).hexdigest()[:10]
+                    schema_name = f"s{schema_hash}.{plural}.{group}"
+
+                    output_dir = Path("/tmp/kcp-publication")
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    publication_file = output_dir / "publication.yaml"
+                    publication_file.write_text(
+                        yaml.safe_dump_all(
+                            [
+                                {
+                                    "apiVersion": "apis.kcp.io/v1alpha2",
+                                    "kind": "APIExport",
+                                    "metadata": {"name": promise_name},
+                                },
+                                {
+                                    "apiVersion": "apis.kcp.io/v1alpha1",
+                                    "kind": "APIResourceSchema",
+                                    "metadata": {"name": schema_name},
+                                },
+                            ],
+                            sort_keys=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    PY
+                    kubectl --kubeconfig /kubeconfigs/kcp-provider/config delete --ignore-not-found -f /tmp/kcp-publication/publication.yaml
+                volumeMounts:
+                  - name: kcp-provider-kubeconfig
+                    mountPath: /kubeconfigs/kcp-provider
+                    readOnly: true
+    resource:
+      configure:
+        - apiVersion: platform.kratix.io/v1alpha1
+          kind: Pipeline
+          metadata:
+            name: render-instance
+          spec:
+            containers:
+              - name: render-native-resources
+                image: python:3.12-alpine
+                command:
+                  - /bin/sh
+                  - -c
+                args:
+                  - |
+                    pip install --no-cache-dir kratix-sdk >/tmp/pip.log
+                    python - <<'PY'
+                    import kratix_sdk as ks
+                    import yaml
+
+                    sdk = ks.KratixSDK()
+                    resource = sdk.read_resource_input()
+
+                    annotations = resource.data.get("metadata", {}).get("annotations", {})
+                    name = annotations.get(
+                        "demo.kcp.kratix.io/source-name", resource.get_name()
+                    )
+                    namespace = resource.get_namespace() or "default"
+                    storage = resource.get_value("spec.storage")
+                    team = resource.get_value("spec.team")
+                    environment = resource.get_value("spec.environment")
+                    version = resource.get_value("spec.version") or "16"
+                    instance_name = f"{team}-{environment}-{name}"
+
+                    common_labels = {
+                        "app.kubernetes.io/name": "postgres",
+                        "app.kubernetes.io/managed-by": "kratix",
+                        "kratix.io/promise-name": "postgres",
+                        "demo.kcp.kratix.io/team": team,
+                        "demo.kcp.kratix.io/environment": environment,
+                    }
+
+                    manifests = [
+                        {
+                            "apiVersion": "v1",
+                            "kind": "ConfigMap",
+                            "metadata": {
+                                "name": f"{name}-connection-info",
+                                "namespace": namespace,
+                                "labels": common_labels,
+                            },
+                            "data": {
+                                "storage": storage,
+                                "team": team,
+                                "environment": environment,
+                                "version": version,
+                                "instanceName": instance_name,
+                            },
+                        },
+                        {
+                            "apiVersion": "v1",
+                            "kind": "PersistentVolumeClaim",
+                            "metadata": {
+                                "name": f"{name}-data",
+                                "namespace": namespace,
+                                "labels": common_labels,
+                            },
+                            "spec": {
+                                "accessModes": ["ReadWriteOnce"],
+                                "resources": {"requests": {"storage": storage}},
+                            },
+                        },
+                    ]
+
+                    rendered_resources = yaml.safe_dump_all(
+                        manifests, sort_keys=False
+                    ).encode("utf-8")
+                    sdk.write_output("postgres-instance.yaml", rendered_resources)
+
+                    status = ks.Status()
+                    status.set(
+                        "message",
+                        f"Provisioned native demo outputs for team {team} in {environment} on Postgres {version}",
+                    )
+                    status.set("storage", storage)
+                    status.set("instanceName", instance_name)
+                    status.set("version", version)
+                    sdk.write_status(status)
+                    PY

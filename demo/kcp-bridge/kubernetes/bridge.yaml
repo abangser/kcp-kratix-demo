@@ -1,0 +1,96 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kcp-kratix-bridge
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kcp-kratix-bridge
+  namespace: default
+rules:
+  - apiGroups:
+      - demo.kcp.kratix.io
+    resources:
+      - postgreses
+    verbs:
+      - get
+      - list
+      - create
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kcp-kratix-bridge
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: kcp-kratix-bridge
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kcp-kratix-bridge
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kcp-kratix-bridge
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kcp-kratix-bridge
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kcp-kratix-bridge
+    spec:
+      serviceAccountName: kcp-kratix-bridge
+      containers:
+        - name: bridge
+          image: python:3.12-alpine
+          command:
+            - /bin/sh
+            - -c
+          args:
+            - |
+              set -eu
+              apk add --no-cache curl >/tmp/apk.log
+              ARCH="$(uname -m)"
+              case "${ARCH}" in
+                x86_64) KUBECTL_ARCH=amd64 ;;
+                aarch64) KUBECTL_ARCH=arm64 ;;
+                *) echo "unsupported architecture: ${ARCH}" >&2; exit 1 ;;
+              esac
+              curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.33.0/bin/linux/${KUBECTL_ARCH}/kubectl"
+              chmod +x /usr/local/bin/kubectl
+              exec python3 /app/bridge.py
+          env:
+            - name: KCP_KUBECONFIG
+              value: /kubeconfigs/kcp/config
+            - name: KCP_WORKSPACE
+              value: root:kcp-demo-tenant
+            - name: KCP_RESOURCE_NAMESPACE
+              value: default
+            - name: BRIDGE_POLL_INTERVAL
+              value: "5"
+          volumeMounts:
+            - name: bridge-script
+              mountPath: /app
+              readOnly: true
+            - name: kcp-tenant-kubeconfig
+              mountPath: /kubeconfigs/kcp
+              readOnly: true
+      volumes:
+        - name: bridge-script
+          configMap:
+            name: kcp-kratix-bridge
+            defaultMode: 0555
+        - name: kcp-tenant-kubeconfig
+          secret:
+            secretName: kcp-tenant-kubeconfig

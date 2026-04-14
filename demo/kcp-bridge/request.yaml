@@ -1,0 +1,9 @@
+apiVersion: demo.kcp.kratix.io/v1alpha1
+kind: Postgres
+metadata:
+  name: payments-dev
+  namespace: default
+spec:
+  storage: 5Gi
+  team: payments
+  environment: dev

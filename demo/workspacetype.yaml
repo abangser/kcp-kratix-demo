@@ -1,0 +1,8 @@
+apiVersion: tenancy.kcp.io/v1alpha1
+kind: WorkspaceType
+metadata:
+  name: demo-universal
+spec:
+  defaultChildWorkspaceType:
+    name: demo-universal
+    path: root
